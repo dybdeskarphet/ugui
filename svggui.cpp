@@ -711,12 +711,15 @@ void Widget::setLayoutBounds(const Rect& dest)
 
   // with inputScale (assuming it can take non-integer values), we have to use floats instead of ints for
   //  layout (otherwise we get untouched pixels along right and/or bottom edges for some window sizes)
-  // a node with zero width or height (but not an invalid rect) can't be scaled
-  real sx = std::abs(dest.width() - src.width()) < thresh || src.width() <= 0 ? 1.0 : dest.width()/src.width();
-  real sy = std::abs(dest.height() - src.height()) < thresh || src.height() <= 0 ? 1.0 : dest.height()/src.height();
+  const bool resizew = std::abs(dest.width() - src.width()) >= thresh;
+  const bool resizeh = std::abs(dest.height() - src.height()) >= thresh;
+  // a node with zero width or height (but not an invalid rect) can't be scaled, but a rect can still be resized
+  real sx = resizew && src.width() > 0 ? dest.width()/src.width() : 1.0;
+  real sy = resizeh && src.height() > 0 ? dest.height()/src.height() : 1.0;
   real dx = dest.left - src.left;
   real dy = dest.top - src.top;
-  if(sx == 1 && sy == 1 && std::abs(dx) < thresh && std::abs(dy) < thresh)
+  const bool resizerect = node->type() == SvgNode::RECT && (resizew || resizeh);
+  if(sx == 1 && sy == 1 && !resizerect && std::abs(dx) < thresh && std::abs(dy) < thresh)
     return;
 
   // this can happen if layout tries to squeeze stuff together - can happen with multiple flex containers
@@ -726,7 +729,7 @@ void Widget::setLayoutBounds(const Rect& dest)
 
   // can also just set w,h for image and use nodes instead of scaling?
   // adjust rect size instead of scaling to handle strokes
-  if(node->type() == SvgNode::RECT && (sx != 1 || sy != 1)) {
+  if(resizerect) {
     SvgRect* rnode = static_cast<SvgRect*>(node);
     Transform2D tf = rnode->totalTransform();
     real sw = rnode->getFloatAttr("stroke-width", 0);
