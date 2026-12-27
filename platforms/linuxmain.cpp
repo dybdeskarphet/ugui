@@ -792,11 +792,20 @@ static int linuxInitTablet(Display* xDisplay, Window xWindow)
 // request clipboard from owner w/ types set by platformRequestClipboard() - also called when window gains focus
 static void requestClipboard()
 {
+  static Timestamp reqTime = 0;
   if(reqTargets.empty())
     return;
   Window owner = XGetSelectionOwner(xContext.dpy, XAtoms.clipboard);
-  if(owner == None || owner == xContext.win)
+  if(owner == xContext.win)
     return;
+  // don't start a second transfer if one is already in progress (but don't wait forever for an owner)
+  if(reqTargetIdx >= 0 && mSecSinceEpoch() - reqTime < 2000)
+    return;
+  // clipboard may have changed since we last read it, so don't keep the old text for pasting
+  currClipboard.clear();
+  if(owner == None)
+    return;
+  reqTime = mSecSinceEpoch();
   reqTargetIdx = 0;
   // XConvertSelection is asynchronous - we have to wait for SelectionNotify message
   XConvertSelection(xContext.dpy, XAtoms.clipboard, reqTargets[0], XAtoms.sdlSel, xContext.win, CurrentTime);
@@ -805,6 +814,8 @@ static void requestClipboard()
 void platformRequestClipboard(std::vector<std::string> mimeTypes, PlatformClipboardCallback callback)
 {
   clipboardCallback = std::move(callback);
+  if(mimeTypes != reqMimeTypes)
+    reqTargetIdx = -1;  // start over w/ the new types
   reqMimeTypes = std::move(mimeTypes);
   reqTargets.clear();
   for(const std::string& type : reqMimeTypes)
@@ -1193,6 +1204,7 @@ static void processX11Event(XEvent* xevent)
     break;
   case SelectionClear:  // another application took ownership of clipboard
     if(xevent->xselectionclear.selection == XAtoms.clipboard) {
+      currClipboard.clear();  // what we copied is no longer the clipboard contents
       SDL_Event event = {0};
       event.type = SDL_CLIPBOARDUPDATE;
       SDL_PushEvent(&event);
