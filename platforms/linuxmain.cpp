@@ -1000,7 +1000,7 @@ static SDL_Keycode keySymToSDLK(KeySym keysym)
   case XK_x: case XK_X: return SDLK_x;
   case XK_y: case XK_Y: return SDLK_y;
   case XK_z: case XK_Z: return SDLK_z;
-  case XK_Return: return SDLK_RETURN;
+  case XK_Return: case XK_KP_Enter: return SDLK_RETURN;
   case XK_space: return SDLK_SPACE;
   case XK_Escape: return SDLK_ESCAPE;
   case XK_Tab: return SDLK_TAB;
@@ -1071,6 +1071,22 @@ static void updateKeymods(SDL_Keycode key, bool down)
 static struct {
   Atom WM_PROTOCOLS, WM_DELETE_WINDOW, NET_WM_PING;
 } WMAtoms;
+
+// long strings (e.g. from an input method) are sent as multiple events, split between UTF-8 characters
+static void pushTextInput(const char* text, size_t len)
+{
+  for(size_t pos = 0; pos < len;) {
+    size_t n = std::min(len - pos, size_t(SDL_TEXTINPUTEVENT_TEXT_SIZE - 1));
+    while(n > 1 && pos + n < len && (uint8_t(text[pos + n]) & 0xC0) == 0x80) { --n; }
+    SDL_Event event = {0};
+    event.text.type = SDL_TEXTINPUT;
+    event.text.windowID = 0;  //keyboard->focus ? keyboard->focus->id : 0;
+    memcpy(event.text.text, text + pos, n);
+    event.text.text[n] = '\0';
+    SDL_PushEvent(&event);
+    pos += n;
+  }
+}
 
 static void processX11Event(XEvent* xevent)
 {
@@ -1175,17 +1191,7 @@ static void processX11Event(XEvent* xevent)
     // char is signed on x86, so cast for the control char check, else UTF-8 lead bytes (>= 0x80) are dropped
     uint8_t c0 = uint8_t(buff[0]);
     if((status != XLookupChars && status != XLookupBoth) || c0 < 0x20 || c0 == 0x7F) { break; }
-    // can't blindly split UTF-8 string, so just print error for now
-    if(count > SDL_TEXTINPUTEVENT_TEXT_SIZE - 1)
-      LOGE("Input string too long!!!");
-    event = {0};
-    event.text.type = SDL_TEXTINPUT;
-    event.text.windowID = 0;  //keyboard->focus ? keyboard->focus->id : 0;
-    char* out = (char*)event.text.text;
-    int nbytes = std::min(size_t(SDL_TEXTINPUTEVENT_TEXT_SIZE - 1), buff.size());
-    strncpy(out, buff.c_str(), nbytes);
-    out[nbytes] = '\0';
-    SDL_PushEvent(&event);
+    pushTextInput(buff.c_str(), count);
     break;
   }
   case GenericEvent:
