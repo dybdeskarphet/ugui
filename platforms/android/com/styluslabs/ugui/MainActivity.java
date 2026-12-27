@@ -171,6 +171,10 @@ class MainView extends SurfaceView implements SurfaceHolder.Callback
       sendMouseEvent(event, action);
       return true;
     }
+    // deliver stylus points as they arrive instead of batched once per frame
+    if(action == MotionEvent.ACTION_DOWN && (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS
+        || event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER))
+      requestUnbufferedDispatch(event);
     switch(action) {
     case 213:  // Galaxy Note pen motion w/ button pressed (some devices)
       action = MotionEvent.ACTION_MOVE;  // fall through
@@ -195,6 +199,12 @@ class MainView extends SurfaceView implements SurfaceHolder.Callback
     case MotionEvent.ACTION_POINTER_DOWN:
       if(i == -1)
         i = event.getActionIndex();  // Non primary pointer up/down
+      // Android 13+ sets FLAG_CANCELED (0x20) when lifting a pointer it has decided was, e.g., a palm
+      if((event.getFlags() & 0x20) != 0
+          && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)) {
+        action = MotionEvent.ACTION_CANCEL;
+        penBtnPressed = false;
+      }
       sendTouchEvent(event, action, i, event.getEventTime(), event.getX(i), event.getY(i), event.getPressure(i), false);
       break;
     case MotionEvent.ACTION_CANCEL:
