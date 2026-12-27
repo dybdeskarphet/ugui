@@ -441,7 +441,7 @@ void UiDriver::pushWheel(Window* win, int dy)
 #ifdef SVGGUI_MULTIWINDOW
   event.wheel.windowID = win->sdlWindow ? SDL_GetWindowID(win->sdlWindow) : 0;
 #endif
-  event.wheel.y = dy;  // position is last mouse position (send motion first)
+  event.wheel.y = dy*SVGGUI_WHEEL_UNITS;  // position is last mouse position (send motion first)
   event.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
   SDL_PeepEvents(&event, 1, SDL_ADDEVENT, 0, 0);
 }

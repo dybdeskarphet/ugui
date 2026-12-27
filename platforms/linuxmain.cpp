@@ -332,10 +332,15 @@ static bool runQueuedTask()
 
 enum {XI2_MOUSE, XI2_DIR_TOUCH, XI2_DEP_TOUCH, XI2_PEN, XI2_ERASER};
 
-typedef struct { float min; float max; int idx; } ValInfo;
+// idx is valuator number, or -1 if device doesn't have it; value is the last one seen, since events only
+//  include valuators which have changed
+typedef struct { float min; float max; int idx; double value; } ValInfo;
+// smooth scrolling axis; value is NAN until we know the position it is relative to
+typedef struct { int idx; double increment; double value; double remainder; } ScrollInfo;
 typedef struct {
   unsigned int buttons, prevButtons;
   ValInfo X, Y, P, tiltX, tiltY;
+  ScrollInfo scrollX, scrollY;
   //float minX, maxX, minY, maxY, minP, maxP, minTiltX, maxTiltX, minTiltY, maxTiltY;
   //int idxX, idxY, idxP, idxTiltX, idxTiltY;
   int deviceId;
@@ -387,23 +392,35 @@ static int xi2GetValuatorValueIfSet(XIDeviceEvent* event, int valuatorNum, doubl
   return offset >= 0;
 }
 
-// used for tablet input and dependent touch input
-static int xi2ReadValuatorsXYP(XIDeviceEvent* xevent, TabletData* device, SDL_Event* event)
+static bool xi2UpdateValuator(XIDeviceEvent* event, ValInfo* val)
+{
+  return val->idx >= 0 && xi2GetValuatorValueIfSet(event, val->idx, &val->value);
+}
+
+static float xi2Normalized(const ValInfo& val)
+{
+  return val.max > val.min ? float((val.value - val.min)/(val.max - val.min)) : 0;
+}
+
+// used for tablet input and dependent touch input; for a tablet, axes missing from the event keep their last
+//  values, but a dependent touch device reports different fingers, so x and y must be present
+static int xi2ReadValuatorsXYP(XIDeviceEvent* xevent, TabletData* device, SDL_Event* event, bool isPen)
 {
   // When screen size changes while app is running, size of DefaultScreenOfDisplay doesn't seem to change,
   //  only root window size changes (xrandr docs say it changes root window size)
   static XWindowAttributes rootAttr = {0};
 
-  double currX = 0, currY = 0, currP = 0;
+  if(device->X.idx < 0 || device->Y.idx < 0)
+    return 0;
+  const bool hasX = xi2UpdateValuator(xevent, &device->X);
+  const bool hasY = xi2UpdateValuator(xevent, &device->Y);
   // abort if we can't read x or y, to avoid invalid points
-  if(!xi2GetValuatorValueIfSet(xevent, device->X.idx, &currX))
+  if(!isPen && !(hasX && hasY))
     return 0;
-  float nx = (currX - device->X.min)/(device->X.max - device->X.min);
-  if(!xi2GetValuatorValueIfSet(xevent, device->Y.idx, &currY))
-    return 0;
-  float ny = (currY - device->Y.min)/(device->Y.max - device->Y.min);
-  xi2GetValuatorValueIfSet(xevent, device->P.idx, &currP);
-  float np = (currP - device->P.min)/(device->P.max - device->P.min);
+  xi2UpdateValuator(xevent, &device->P);
+  float nx = xi2Normalized(device->X);
+  float ny = xi2Normalized(device->Y);
+  float np = xi2Normalized(device->P);
 
   float dx = xevent->event_x - xevent->root_x;
   float dy = xevent->event_y - xevent->root_y;
@@ -423,7 +440,7 @@ static int xi2ReadValuatorsXYP(XIDeviceEvent* xevent, TabletData* device, SDL_Ev
 // - see bugreports.qt.io/browse/QTBUG-48151 and links there, esp. bugs.freedesktop.org/show_bug.cgi?id=92186
 // We could also try using XI_RawMotion events, for which order of values seem to be fixed - see, e.g.,
 //  https://github.com/glfw/glfw/pull/1445/files
-static void xi2ReportTabletEvent(XIDeviceEvent* xevent, TabletData* device)
+static void xi2ReportTabletEvent(XIDeviceEvent* xevent, TabletData* device, float minPressure = 0)
 {
   unsigned int button = device->buttons ^ device->prevButtons;
   unsigned int eventtype = SDL_FINGERMOTION;
@@ -438,13 +455,18 @@ static void xi2ReportTabletEvent(XIDeviceEvent* xevent, TabletData* device)
   // POINTER_FLAGS >> 4 == SDL_BUTTON_LMASK for pen down w/ no barrel buttons pressed, as desired
   event.tfinger.fingerId = eventtype == SDL_FINGERMOTION ? device->buttons : button;
   // PeepEvents bypasses gesture recognizer and event filters
-  if(xi2ReadValuatorsXYP(xevent, device, &event)) {
-    // get tilt
-    double tiltX = 0, tiltY = 0;
-    if(xi2GetValuatorValueIfSet(xevent, device->tiltX.idx, &tiltX))
-      event.tfinger.dx = 2*tiltX/(device->tiltX.max - device->tiltY.min);  // scale to -1 .. +1
-    if(xi2GetValuatorValueIfSet(xevent, device->tiltY.idx, &tiltY))
-      event.tfinger.dy = 2*tiltY/(device->tiltY.max - device->tiltY.min);
+  if(xi2ReadValuatorsXYP(xevent, device, &event, true)) {
+    if(eventtype == SDL_FINGERUP)
+      event.tfinger.pressure = 0;
+    else if(event.tfinger.pressure < minPressure)
+      event.tfinger.pressure = minPressure;
+    // get tilt, scaled to -1 .. +1
+    xi2UpdateValuator(xevent, &device->tiltX);
+    xi2UpdateValuator(xevent, &device->tiltY);
+    if(device->tiltX.idx >= 0 && device->tiltX.max > device->tiltX.min)
+      event.tfinger.dx = 2*device->tiltX.value/(device->tiltX.max - device->tiltX.min);
+    if(device->tiltY.idx >= 0 && device->tiltY.max > device->tiltY.min)
+      event.tfinger.dy = 2*device->tiltY.value/(device->tiltY.max - device->tiltY.min);
 
     SDL_PeepEvents(&event, 1, SDL_ADDEVENT, 0, 0); //SDL_PushEvent(&event);
     device->prevButtons = device->buttons;
@@ -482,21 +504,80 @@ static void xi2ReportMouseEvent(XIDeviceEvent* xevent, TabletData* device)
   SDL_PeepEvents(&event, 1, SDL_ADDEVENT, 0, 0); //SDL_PushEvent(&event);
 }
 
-static void xi2ReportWheelEvent(XIDeviceEvent* xevent, TabletData* device)
+// x, y are in 1/120 notch units
+static void xi2SendWheel(int x, int y, int mods)
 {
-  int b = xevent->detail;
   SDL_Event event = {0};
   event.type = SDL_MOUSEWHEEL;
   event.wheel.timestamp = SDL_GetTicks();
   //event.wheel.windowID = 0;
   //event.wheel.which = 0;  //SDL_TOUCH_MOUSEID;
-  event.wheel.x = b == 6 ? 1 : (b == 7 ? -1 : 0);
-  event.wheel.y = b == 4 ? 1 : (b == 5 ? -1 : 0);
+  event.wheel.x = x;
+  event.wheel.y = y;
   // SDL mod state is updates when sending events, not processing, so checking when processing wheel event
   //  fails for Wacom tablet pinch-zoom which sends Ctrl press + wheel event + Ctrl release
-  event.wheel.direction = SDL_MOUSEWHEEL_NORMAL | (SDL_GetModState() << 16);
+  event.wheel.direction = SDL_MOUSEWHEEL_NORMAL | (mods << 16);
   SDL_PeepEvents(&event, 1, SDL_ADDEVENT, 0, 0);
 }
+
+static void xi2ReportWheelEvent(XIDeviceEvent* xevent, TabletData* device)
+{
+  int b = xevent->detail;
+  int x = b == 6 ? 1 : (b == 7 ? -1 : 0);
+  int y = b == 4 ? 1 : (b == 5 ? -1 : 0);
+  xi2SendWheel(120*x, 120*y, SDL_GetModState());
+}
+
+// change in a smooth scrolling axis, in 1/120 notch units; fractions are carried over to the next event
+static int xi2ScrollDelta(XIDeviceEvent* xevent, ScrollInfo* scroll)
+{
+  double value = 0;
+  if(scroll->idx < 0 || !xi2GetValuatorValueIfSet(xevent, scroll->idx, &value))
+    return 0;
+  const double prev = scroll->value;
+  scroll->value = value;
+  if(std::isnan(prev) || scroll->increment == 0)
+    return 0;
+  // increasing value is scrolling down or right, which is negative here
+  const double delta = scroll->remainder - 120*(value - prev)/scroll->increment;
+  const int whole = int(delta);
+  scroll->remainder = delta - whole;
+  return whole;
+}
+
+// scroll positions can change while pointer is outside our window, so next event only sets the position
+static void xi2ResetScroll()
+{
+  for(size_t ii = 0; ii < nTablets; ++ii) {
+    tabletData[ii].scrollX.value = NAN;
+    tabletData[ii].scrollY.value = NAN;
+    tabletData[ii].scrollX.remainder = 0;
+    tabletData[ii].scrollY.remainder = 0;
+  }
+}
+
+#ifdef XI_GesturePinchBegin
+// touchpad pinch is sent as Ctrl + wheel, w/ 120 units for a 1.25x change in scale
+static void xi2ReportPinchEvent(XIGesturePinchEvent* xevent, uint32_t evtype)
+{
+  static double prevScale = 1;
+  static double remainder = 0;
+  if(evtype == XI_GesturePinchBegin) {
+    prevScale = 1;
+    remainder = 0;
+  }
+  if(xevent->scale <= 0)
+    return;
+  const double delta = remainder + 120*std::log(xevent->scale/prevScale)/std::log(1.25);
+  int whole = int(delta);
+  remainder = delta - whole;
+  prevScale = xevent->scale;
+  if(whole == 0)
+    return;
+  if(whole % 120 == 0) { whole += whole > 0 ? 1 : -1; }  // whole notches mean a mouse wheel to the app
+  xi2SendWheel(0, whole, KMOD_CTRL);
+}
+#endif
 
 void xi2ReportTouchEvent(XIDeviceEvent* xevent, uint32_t evtype)
 {
@@ -509,7 +590,7 @@ void xi2ReportTouchEvent(XIDeviceEvent* xevent, uint32_t evtype)
   event.tfinger.y = xevent->event_y;
   TabletData* devinfo = findDevice(xevent->sourceid);
   if(devinfo && devinfo->type == XI2_DEP_TOUCH)
-    xi2ReadValuatorsXYP(xevent, devinfo, &event);
+    xi2ReadValuatorsXYP(xevent, devinfo, &event, false);
   event.tfinger.pressure = 1;
   SDL_PeepEvents(&event, 1, SDL_ADDEVENT, 0, 0);  //SDL_PushEvent(&event);
 }
@@ -520,6 +601,7 @@ static void initValInfo(ValInfo* val, XIValuatorClassInfo* vci)
   val->min = vci->min;
   val->max = vci->max;
   val->idx = vci->number;
+  val->value = vci->value;
 }
 
 static void enumerateDevices(Display* xDisplay)
@@ -536,6 +618,17 @@ static void enumerateDevices(Display* xDisplay)
     int isTouch = 0;
     TabletData* devinfo = &tabletData[nTablets];
     devinfo->X.idx = -1;  devinfo->Y.idx = -1;  devinfo->P.idx = -1;
+    devinfo->tiltX.idx = -1;  devinfo->tiltY.idx = -1;
+    devinfo->scrollX.idx = -1;  devinfo->scrollY.idx = -1;
+    for (int c = 0; c < devices[ii].num_classes; ++c) {
+      if(devices[ii].classes[c]->type == XIScrollClass) {
+        XIScrollClassInfo* sci = (XIScrollClassInfo*)(devices[ii].classes[c]);
+        ScrollInfo& scroll = sci->scroll_type == XIScrollTypeVertical ? devinfo->scrollY : devinfo->scrollX;
+        scroll.idx = sci->number;
+        scroll.increment = sci->increment;
+        scroll.value = NAN;
+      }
+    }
     for (int c = 0; c < devices[ii].num_classes; ++c) {
       if(devices[ii].classes[c]->type == XITouchClass) {
         XITouchClassInfo* tci = (XITouchClassInfo*)(devices[ii].classes[c]);
@@ -589,7 +682,12 @@ static int xiToSDLButton(uint32_t b)
 static void processXinput2Event(XGenericEventCookie* cookie)
 {
   XIDeviceEvent* xiDeviceEvent = (XIDeviceEvent*)cookie->data;
-  if(cookie->evtype == XI_TouchUpdate) xi2ReportTouchEvent(xiDeviceEvent, SDL_FINGERMOTION);
+  if(cookie->evtype == XI_HierarchyChanged) enumerateDevices(cookie->display);  // device added or removed
+#ifdef XI_GesturePinchBegin
+  else if(cookie->evtype >= XI_GesturePinchBegin && cookie->evtype <= XI_GesturePinchEnd)
+    xi2ReportPinchEvent((XIGesturePinchEvent*)cookie->data, cookie->evtype);
+#endif
+  else if(cookie->evtype == XI_TouchUpdate) xi2ReportTouchEvent(xiDeviceEvent, SDL_FINGERMOTION);
   else if(cookie->evtype == XI_TouchBegin) xi2ReportTouchEvent(xiDeviceEvent, SDL_FINGERDOWN);
   else if(cookie->evtype == XI_TouchEnd) xi2ReportTouchEvent(xiDeviceEvent, SDL_FINGERUP);
   else if(cookie->evtype == XI_Motion || cookie->evtype == XI_ButtonPress || cookie->evtype == XI_ButtonRelease) {
@@ -601,9 +699,17 @@ static void processXinput2Event(XGenericEventCookie* cookie)
     // Dependent touch devices may send wheel events for scroll and zoom gestures
     if(devinfo->type == XI2_DIR_TOUCH)
       return;
+    const bool smoothScroll = devinfo->scrollX.idx >= 0 || devinfo->scrollY.idx >= 0;
+    if(cookie->evtype == XI_Motion && smoothScroll) {
+      const int sx = xi2ScrollDelta(xiDeviceEvent, &devinfo->scrollX);
+      const int sy = xi2ScrollDelta(xiDeviceEvent, &devinfo->scrollY);
+      if(sx != 0 || sy != 0)
+        xi2SendWheel(sx, sy, SDL_GetModState());
+    }
     // buttons 4,5,6,7 are for +y,-y,+x,-x scrolling
-    if(xiDeviceEvent->detail >= 4 && xiDeviceEvent->detail <= 7) {  //&& devinfo->type == XI2_MOUSE) {
-      if(cookie->evtype == XI_ButtonPress)
+    if(cookie->evtype != XI_Motion && xiDeviceEvent->detail >= 4 && xiDeviceEvent->detail <= 7) {
+      // for a smooth scrolling device, server also sends button events, which we must not count again
+      if(cookie->evtype == XI_ButtonPress && !(smoothScroll && (xiDeviceEvent->flags & XIPointerEmulated)))
         xi2ReportWheelEvent(xiDeviceEvent, devinfo);
       return;
     }
@@ -612,14 +718,20 @@ static void processXinput2Event(XGenericEventCookie* cookie)
     // XWayland sends motion events and button events on different slave pointers, so force single state
     if(devinfo->type == XI2_MOUSE && mouseData) { devinfo = mouseData; }
     // we could maybe use xiDeviceEvent->buttons.mask >> 1 instead of tracking button state ourselves
+    const unsigned int btn = xiToSDLButton(xiDeviceEvent->detail);
     if(cookie->evtype == XI_ButtonPress)
-      devinfo->buttons |= xiToSDLButton(xiDeviceEvent->detail);
-    else if(cookie->evtype == XI_ButtonRelease)
-      devinfo->buttons ^= xiToSDLButton(xiDeviceEvent->detail);
-    // AbsX, AbsY don't seem to be set for pen press/release events, so wait for next motion event if pen
+      devinfo->buttons |= btn;
+    else if(cookie->evtype == XI_ButtonRelease) {
+      // pen tapped w/o a motion event in between: report the press before the release
+      if(devinfo->type != XI2_MOUSE && (devinfo->buttons & ~devinfo->prevButtons & btn))
+        xi2ReportTabletEvent(xiDeviceEvent, devinfo, 0.5f);
+      devinfo->buttons &= ~btn;
+    }
+    // AbsX, AbsY, and pressure aren't set for pen press events, so wait for next motion event for press;
+    //  release is reported immediately since there may be no motion event after pen is lifted
     if(devinfo->type == XI2_MOUSE)
       xi2ReportMouseEvent(xiDeviceEvent, devinfo);
-    else if(cookie->evtype == XI_Motion)
+    else if(cookie->evtype != XI_ButtonPress)
       xi2ReportTabletEvent(xiDeviceEvent, devinfo);
   }
 }
@@ -757,17 +869,23 @@ static int linuxInitTablet(Display* xDisplay, Window xWindow)
   if(!XQueryExtension(xDisplay, "XInputExtension", &xinput2_opcode, &event, &err))
     return 0;
 
-  XAtoms.absX = XInternAtom(xDisplay, "Abs X", 1);
-  XAtoms.absY = XInternAtom(xDisplay, "Abs Y", 1);
-  XAtoms.absP = XInternAtom(xDisplay, "Abs Pressure", 1);
-  XAtoms.tiltX = XInternAtom(xDisplay, "Abs Tilt X", 1);
-  XAtoms.tiltY = XInternAtom(xDisplay, "Abs Tilt Y", 1);
+  // tell server which version we support (required for smooth scrolling and gestures); it replies with the
+  //  lower of that and its own
+  int xiMajor = 2, xiMinor = 4;
+  const bool xiQueried = XIQueryVersion(xDisplay, &xiMajor, &xiMinor) == Success;
+
+  // create the atoms if they don't exist, since a tablet may be plugged in later
+  XAtoms.absX = XInternAtom(xDisplay, "Abs X", 0);
+  XAtoms.absY = XInternAtom(xDisplay, "Abs Y", 0);
+  XAtoms.absP = XInternAtom(xDisplay, "Abs Pressure", 0);
+  XAtoms.tiltX = XInternAtom(xDisplay, "Abs Tilt X", 0);
+  XAtoms.tiltY = XInternAtom(xDisplay, "Abs Tilt Y", 0);
 
   enumerateDevices(xDisplay);
 
   // disable the events enabled by SDL
   XIEventMask eventmask;
-  unsigned char mask[3] = { 0,0,0 };
+  unsigned char mask[XIMaskLen(XI_LASTEVENT)] = {0};
   eventmask.deviceid = XIAllMasterDevices;
   eventmask.mask_len = sizeof(mask);
   eventmask.mask = mask;
@@ -779,7 +897,20 @@ static int linuxInitTablet(Display* xDisplay, Window xWindow)
   XISetMask(mask, XI_ButtonPress);
   XISetMask(mask, XI_ButtonRelease);
   XISetMask(mask, XI_Motion);
+#ifdef XI_GesturePinchBegin
+  if(xiQueried && (xiMajor > 2 || (xiMajor == 2 && xiMinor >= 4))) {
+    XISetMask(mask, XI_GesturePinchBegin);
+    XISetMask(mask, XI_GesturePinchUpdate);
+    XISetMask(mask, XI_GesturePinchEnd);
+  }
+#endif
   XISelectEvents(xDisplay, xWindow, &eventmask, 1);
+
+  // notification of devices being added or removed
+  unsigned char hmask[XIMaskLen(XI_HierarchyChanged)] = {0};
+  XISetMask(hmask, XI_HierarchyChanged);
+  XIEventMask hierarchymask = {XIAllDevices, sizeof(hmask), hmask};
+  XISelectEvents(xDisplay, DefaultRootWindow(xDisplay), &hierarchymask, 1);
 
   return nTablets;
 }
@@ -1138,6 +1269,7 @@ static void processX11Event(XEvent* xevent)
   }
   case LeaveNotify:
   {
+    xi2ResetScroll();
     // clear hover state; while a button is held, wait for NotifyUngrab (sent on release outside window)
     const XCrossingEvent& xc = xevent->xcrossing;
     const unsigned int btnmask = Button1Mask | Button2Mask | Button3Mask | Button4Mask | Button5Mask;

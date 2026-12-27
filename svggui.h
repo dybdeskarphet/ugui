@@ -7,6 +7,14 @@
 #include "ulib/platformutil.h"
 #include "svggui_platform.h"
 
+// units of SDL_MOUSEWHEEL x, y sent by the platform, per notch: our platform layers (and SDL on Windows)
+//  send 1/120 notch, others whole notches
+#if PLATFORM_WIN || PLATFORM_EMSCRIPTEN || PLATFORM_OSX || (PLATFORM_LINUX && defined(SVGGUI_NO_SDL))
+#define SVGGUI_WHEEL_UNITS 120
+#else
+#define SVGGUI_WHEEL_UNITS 1
+#endif
+
 // https://github.com/randrew/layout - based on https://bitbucket.org/duangle/oui-blendish
 //extern "C" {
 #define LAY_FLOAT 1
