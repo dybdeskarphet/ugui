@@ -17,6 +17,7 @@
 #include <climits>
 #include <clocale>
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <deque>
 #include <thread>
@@ -256,14 +257,25 @@ int SDL_GetDisplayBounds(int display, SDL_Rect* rect)
   return 0;
 }
 
-// nominal DPI: physical size from XRandR is often wrong (e.g. faked as 96 dpi) and Xft.dpi is often unset;
-//  in any case, desktop displays are viewed from further away than mobile devices, so we assume 12 in display
-//  width (long side)
+// value of Xft.dpi resource (desktop's scale setting, 96 = 1x), or 0 if not set
+static float xftDPI(const char* resources)
+{
+  const char* p = resources ? strstr(resources, "Xft.dpi:") : NULL;
+  return p && (p == resources || p[-1] == '\n') ? float(atof(p + 8)) : 0;
+}
+
+// nominal DPI: physical size from XRandR is often wrong (e.g. faked as 96 dpi); in any case, desktop displays
+//  are viewed from further away than mobile devices, so we assume 12 in display width (long side), unless the
+//  user has set a scale for the desktop
 int SDL_GetDisplayDPI(int displayIndex, float* ddpi, float* hdpi, float* vdpi)
 {
   SDL_Rect r = {0, 0, 0, 0};
   if(SDL_GetDisplayBounds(displayIndex, &r) != 0 || r.w <= 0) { return -1; }
   float dpi = std::max(r.w, r.h)/12.0f;
+  // 96 is the default, set even if user hasn't chosen anything, so only follow other values; 160 is what we
+  //  use for a 1080p display
+  const float xft = xftDPI(XResourceManagerString(xContext.dpy));
+  if(xft >= 48 && std::fabs(xft - 96) > 0.5f) { dpi = xft*160/96; }
   if(ddpi) { *ddpi = dpi; }
   if(hdpi) { *hdpi = dpi; }
   if(vdpi) { *vdpi = dpi; }
